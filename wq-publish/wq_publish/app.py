@@ -16,7 +16,13 @@ from flask import (
     url_for,
 )
 
-from .storage import LIVE_FILENAME, PublishConflictError, Storage
+from .storage import (
+    LIVE_FILENAME,
+    PublishConflictError,
+    ReceiptRejectedError,
+    Storage,
+    VersionNotFoundError,
+)
 from .validation import format_concentration, validate_csv
 
 MAX_UPLOAD_BYTES = 16 * 1024 * 1024
@@ -58,8 +64,16 @@ def create_app(data_dir: str | None = None, downstream_dir: str | None = None) -
         reg = storage.current_registry()
         rows = storage.current_rows()
         events = storage.recent_events()
+        versions = storage.list_versions()
+        current_version = reg["current_version"] if reg else None
+        current_status = next(
+            (v["recon_complete"] for v in versions
+             if current_version is not None and v["version"] == current_version),
+            None,
+        )
         return render_template(
             "index.html", reg=reg, rows=rows, events=events,
+            versions=versions, current_status=current_status,
             live_filename=LIVE_FILENAME,
         )
 
@@ -170,6 +184,90 @@ def create_app(data_dir: str | None = None, downstream_dir: str | None = None) -
         return send_file(
             storage.live_path, mimetype="text/csv",
             download_name=LIVE_FILENAME, as_attachment=False,
+        )
+
+    # ---------- 下游接收对账 ----------
+    @app.get("/reconcile")
+    def reconcile_page():
+        selected_raw = request.args.get("version", "")
+        versions = storage.list_versions()
+        if not versions:
+            flash("尚无已发布版本，无法对账", "info")
+            return redirect(url_for("index"))
+
+        try:
+            selected = int(selected_raw) if selected_raw else versions[0]["version"]
+        except ValueError:
+            abort(404, description="版本号格式不正确")
+        ver = storage.version_info(selected)
+        if ver is None:
+            abort(404, description=f"发布版本 v{selected} 不存在")
+
+        reports = storage.list_reports(selected)
+        published_rows = storage.version_rows(selected)
+        reg = storage.current_registry()
+        current_version = reg["current_version"] if reg else None
+        return render_template(
+            "reconcile.html",
+            versions=versions, selected=selected, ver=ver,
+            reports=reports, published_rows=published_rows,
+            current_version=current_version,
+        )
+
+    @app.post("/reconcile/<int:version>/upload")
+    def reconcile_upload(version):
+        upload = request.files.get("receipt_file")
+        if upload is None or not upload.filename:
+            flash("请选择下游导出的接收回执 CSV 文件", "error")
+            return redirect(url_for("reconcile_page", version=version))
+        raw = upload.read()
+        if len(raw) > MAX_UPLOAD_BYTES:
+            flash("回执文件超过 16MB 上限", "error")
+            return redirect(url_for("reconcile_page", version=version))
+
+        try:
+            # 对账不阻塞发布、不改动任何发布数据；校验失败抛异常，
+            # 存储层不写入新报告，上次完整报告保持不变
+            report = storage.save_reconciliation(version, raw, upload.filename)
+        except VersionNotFoundError as exc:
+            abort(404, description=str(exc))
+        except ReceiptRejectedError as exc:
+            for msg in exc.errors:
+                flash(f"回执整份拒绝：{msg}", "error")
+            return redirect(url_for("reconcile_page", version=version))
+        except sqlite3.OperationalError as exc:
+            app.logger.warning("reconcile lock contention: %s", exc)
+            flash("当前有其他回执正在写入，请稍后重试", "error")
+            return redirect(url_for("reconcile_page", version=version))
+
+        if report["complete"]:
+            flash(
+                f"对账通过（第 {report['seq']} 份回执）：接收 {report['received_count']} 行，"
+                "漏收/多收/浓度不符均为 0，该版本已标记为采齐",
+                "success",
+            )
+        else:
+            flash(
+                f"报告已保存（第 {report['seq']} 份回执）：漏收 {report['missing_count']} / "
+                f"多收 {report['extra_count']} / 浓度不符 {report['mismatch_count']}，"
+                "该版本尚未采齐",
+                "error",
+            )
+        return redirect(url_for("report_page", report_id=report["id"]))
+
+    @app.get("/reconcile/report/<int:report_id>")
+    def report_page(report_id):
+        report = storage.get_report(report_id)
+        if report is None:
+            abort(404, description="对账报告不存在")
+        ver = storage.version_info(report["version"])
+        if ver is None:
+            abort(404, description="报告对应的发布版本不存在")
+        reg = storage.current_registry()
+        current_version = reg["current_version"] if reg else None
+        return render_template(
+            "report.html", report=report, ver=ver,
+            current_version=current_version,
         )
 
     @app.errorhandler(413)

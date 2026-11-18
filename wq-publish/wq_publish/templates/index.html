@@ -15,6 +15,26 @@
     下游采集程序读取：<code>downstream/{{ live_filename }}</code>
     （<a href="{{ url_for('published_csv') }}">查看已发布 CSV</a>，文件原子替换，下游只会读到完整旧版或新版）
   </p>
+  {% if current_status is none %}
+  <div class="banner" style="margin:14px 0 0">
+    <strong>当前 v{{ reg.current_version }} 尚待对账：</strong>
+    尚未收到任何通过校验的下游接收回执。请前往
+    <a href="{{ url_for('reconcile_page', version=reg.current_version) }}">下游接收对账页</a>
+    上传该版本的接收 CSV，核对漏收 / 多收 / 浓度不符。
+  </div>
+  {% elif current_status %}
+  <p style="margin:14px 0 0">
+    <span class="tag ok">已采齐</span>
+    <span class="muted">当前 v{{ reg.current_version }} 最新对账报告显示下游完整接收。</span>
+    <a href="{{ url_for('reconcile_page', version=reg.current_version) }}">查看对账记录</a>
+  </p>
+  {% else %}
+  <p style="margin:14px 0 0">
+    <span class="tag warn">未采齐</span>
+    <span class="muted">当前 v{{ reg.current_version }} 最新对账报告存在漏收 / 多收 / 浓度不符，需要处理后重传回执。</span>
+    <a href="{{ url_for('reconcile_page', version=reg.current_version) }}">前往对账</a>
+  </p>
+  {% endif %}
   {% else %}
   <p class="muted" style="margin-bottom:0">尚未发布任何版本。首次发布将整批写入并登记为 v1。</p>
   {% endif %}
@@ -51,6 +71,42 @@
   </div>
 </div>
 {% endif %}
+
+<div class="card">
+  <h2>发布版本与对账状态</h2>
+  {% if versions %}
+  <p class="muted">新版本发布后，旧版本的对账报告仍可查看；每个版本的“采齐”状态只由该版本自己的最新报告决定。</p>
+  <table>
+    <thead><tr>
+      <th style="width:80px">版本</th><th style="width:150px">批次号</th>
+      <th style="width:70px">行数</th><th style="width:200px">发布时间 (UTC)</th>
+      <th style="width:120px">对账状态</th><th>操作</th>
+    </tr></thead>
+    <tbody>
+    {% for v in versions %}
+      <tr>
+        <td>v{{ v.version }}{% if v.version == reg.current_version %} <span class="tag same">当前</span>{% endif %}</td>
+        <td>{{ v.batch_no }}</td>
+        <td>{{ v.row_count }}</td>
+        <td>{{ v.published_at }}</td>
+        <td>
+          {% if v.recon_complete is none %}
+            <span class="tag pending">尚待对账</span>
+          {% elif v.recon_complete %}
+            <span class="tag ok">已采齐</span>
+          {% else %}
+            <span class="tag warn">未采齐</span>
+          {% endif %}
+        </td>
+        <td><a href="{{ url_for('reconcile_page', version=v.version) }}">上传回执 / 查看报告</a></td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="muted" style="margin-bottom:0">暂无已发布版本。</p>
+  {% endif %}
+</div>
 
 <div class="card">
   <h2>最近事件（含启动恢复记录）</h2>

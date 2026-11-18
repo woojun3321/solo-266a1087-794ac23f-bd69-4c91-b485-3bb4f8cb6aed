@@ -15,16 +15,33 @@ import hashlib
 import json
 import os
 import sqlite3
+import threading
 import uuid
 from datetime import datetime, timedelta, timezone
 
-from .validation import format_concentration, render_csv
+from .validation import (
+    format_concentration,
+    render_csv,
+    validate_receipt_csv,
+)
 
 LIVE_FILENAME = "published_results.csv"
 
 
 class PublishConflictError(Exception):
     """确认发布时基线版本已过期，需要重新预览。"""
+
+
+class ReceiptRejectedError(Exception):
+    """回执校验失败（重复键/非法浓度等），整份拒绝，不改动既有报告。"""
+
+    def __init__(self, errors: list[str]):
+        super().__init__("；".join(errors))
+        self.errors = errors
+
+
+class VersionNotFoundError(Exception):
+    """对账时选择的发布版本不存在。"""
 
 
 def _now() -> str:
@@ -41,6 +58,9 @@ class Storage:
         self.live_path = os.path.join(self.downstream_dir, LIVE_FILENAME)
         self.quarantine_dir = os.path.join(self.data_dir, "quarantine")
         os.makedirs(self.quarantine_dir, exist_ok=True)
+        # 回执接收顺序锁：同一进程内保证“先到达的先处理完”，
+        # 慢的早传请求不可能被后到达的请求抢先落库（配合 BEGIN IMMEDIATE 事务）。
+        self._receipt_lock = threading.Lock()
         self._init_db()
         self.recover()
 
@@ -90,8 +110,64 @@ class Storage:
                     kind TEXT NOT NULL,
                     detail TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS published_versions (
+                    version INTEGER PRIMARY KEY,
+                    batch_no TEXT NOT NULL,
+                    row_count INTEGER NOT NULL,
+                    published_at TEXT NOT NULL,
+                    content_hash TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS reconciliation_reports (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    version INTEGER NOT NULL,
+                    seq INTEGER NOT NULL,
+                    received_count INTEGER NOT NULL,
+                    missing_count INTEGER NOT NULL,
+                    extra_count INTEGER NOT NULL,
+                    mismatch_count INTEGER NOT NULL,
+                    complete INTEGER NOT NULL CHECK (complete IN (0, 1)),
+                    filename TEXT NOT NULL,
+                    detail TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    UNIQUE (version, seq)
+                );
+                CREATE INDEX IF NOT EXISTS idx_recon_version
+                    ON reconciliation_reports(version);
                 """
             )
+            self._migrate(conn)
+
+    def _migrate(self, conn: sqlite3.Connection) -> None:
+        """老库升级：从 results/registry 回填 published_versions。"""
+        has_versions = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='published_versions'"
+        ).fetchone()
+        if not has_versions:
+            return
+        existing = conn.execute("SELECT COUNT(*) AS n FROM published_versions").fetchone()
+        if existing["n"] > 0:
+            return
+        # 以每个版本在 results 中的行数、registry 中保留的发布元信息回填
+        reg = conn.execute("SELECT * FROM registry WHERE id = 1").fetchone()
+        version_rows = conn.execute(
+            "SELECT version, COUNT(*) AS n FROM results GROUP BY version"
+        ).fetchall()
+        for vr in version_rows:
+            version = vr["version"]
+            if reg is not None and version == reg["current_version"]:
+                conn.execute(
+                    "INSERT INTO published_versions(version, batch_no, row_count,"
+                    " published_at, content_hash) VALUES (?,?,?,?,?)",
+                    (version, reg["batch_no"], vr["n"], reg["published_at"],
+                     reg["content_hash"]),
+                )
+            else:
+                conn.execute(
+                    "INSERT INTO published_versions(version, batch_no, row_count,"
+                    " published_at, content_hash) VALUES (?,?,?,?,?)",
+                    (version, f"v{version}（历史版本，迁移补登）", vr["n"],
+                     _now(), ""),
+                )
 
     def _log(self, conn: sqlite3.Connection, kind: str, detail: str) -> None:
         conn.execute(
@@ -399,6 +475,11 @@ class Storage:
                 (new_version, session["batch_no"], len(rows), _now(), content_hash),
             )
             conn.execute(
+                "INSERT INTO published_versions(version, batch_no, row_count,"
+                " published_at, content_hash) VALUES (?,?,?,?,?)",
+                (new_version, session["batch_no"], len(rows), _now(), content_hash),
+            )
+            conn.execute(
                 "UPDATE revision_sessions SET status='published' WHERE token=?",
                 (token,),
             )
@@ -408,6 +489,159 @@ class Storage:
                 f"sha256={content_hash[:12]}…",
             )
             return new_version, len(rows)
+
+    # ---------- 下游接收对账 ----------
+    def list_versions(self) -> list[sqlite3.Row]:
+        """全部已发布版本（新→旧），并附带每版本最新对账状态。"""
+        with self._connect() as conn:
+            versions = conn.execute(
+                "SELECT * FROM published_versions ORDER BY version DESC"
+            ).fetchall()
+            result = []
+            for v in versions:
+                item = dict(v)
+                latest = self._latest_report_row(conn, v["version"])
+                item["recon_complete"] = bool(latest["complete"]) if latest else None
+                item["recon_report_id"] = latest["id"] if latest else None
+                result.append(item)
+            return result
+
+    def version_info(self, version: int):
+        with self._connect() as conn:
+            return conn.execute(
+                "SELECT * FROM published_versions WHERE version = ?", (version,)
+            ).fetchone()
+
+    def version_rows(self, version: int) -> list[dict]:
+        """指定发布版本留存的全部结果（对账基准，永不被回执修改）。"""
+        with self._connect() as conn:
+            return self._version_rows(conn, version)
+
+    @staticmethod
+    def _latest_report_row(conn: sqlite3.Connection, version: int):
+        return conn.execute(
+            "SELECT * FROM reconciliation_reports WHERE version = ? "
+            "ORDER BY seq DESC LIMIT 1",
+            (version,),
+        ).fetchone()
+
+    def latest_report(self, version: int):
+        with self._connect() as conn:
+            row = self._latest_report_row(conn, version)
+            return self._report_to_dict(row) if row else None
+
+    def list_reports(self, version: int) -> list[dict]:
+        """同一版本的历次对账报告（新→旧），旧报告始终保留可查。"""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM reconciliation_reports WHERE version = ? "
+                "ORDER BY seq DESC",
+                (version,),
+            ).fetchall()
+            return [self._report_to_dict(r) for r in rows]
+
+    def get_report(self, report_id: int):
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM reconciliation_reports WHERE id = ?", (report_id,)
+            ).fetchone()
+            return self._report_to_dict(row) if row else None
+
+    @staticmethod
+    def _report_to_dict(row: sqlite3.Row) -> dict:
+        data = dict(row)
+        data["detail"] = json.loads(data["detail"])
+        data["complete"] = bool(data["complete"])
+        return data
+
+    @staticmethod
+    def build_reconciliation(published_rows: list[dict],
+                             received_rows: list[dict]) -> dict:
+        """逐项比对留存结果与下游回执，返回漏收/多收/浓度不符三类记录。
+
+        键为 (样本号, 检测项目)；received_rows 为空（仅表头回执）时，
+        留存结果全部进入漏收。
+        """
+        published = {(r["sample_no"], r["analyte"]): r["concentration"]
+                     for r in published_rows}
+        received = {(r["sample_no"], r["analyte"]): r["concentration"]
+                    for r in received_rows}
+        missing, extra, mismatch = [], [], []
+        for key, val in published.items():
+            if key not in received:
+                missing.append({"sample_no": key[0], "analyte": key[1],
+                                "published": val})
+            elif received[key] != val:
+                mismatch.append({"sample_no": key[0], "analyte": key[1],
+                                 "published": val, "received": received[key]})
+        for key, val in received.items():
+            if key not in published:
+                extra.append({"sample_no": key[0], "analyte": key[1],
+                              "received": val})
+        missing.sort(key=lambda d: (d["sample_no"], d["analyte"]))
+        extra.sort(key=lambda d: (d["sample_no"], d["analyte"]))
+        mismatch.sort(key=lambda d: (d["sample_no"], d["analyte"]))
+        return {"missing": missing, "extra": extra, "mismatch": mismatch}
+
+    def save_reconciliation(self, version: int, raw_bytes: bytes,
+                            filename: str) -> dict:
+        """校验并保存一份对账报告，返回报告 dict。
+
+        顺序与原子性：
+        * 进程内 ``_receipt_lock`` 让回执按上传到达顺序串行处理——先到的请求
+          即使处理更慢，也一定先于后到请求落库，后者不可能反向覆盖；
+        * 落库在 ``BEGIN IMMEDIATE`` 单事务内完成，校验失败直接抛
+          :class:`ReceiptRejectedError`，不写入任何报告、不改变上次完整报告；
+        * 报告只追加（version+seq 唯一），“采齐”状态由该版本最新报告派生，
+          重传回执不会删除旧报告。
+        """
+        # 先取顺序锁再做任何校验/写库，保证到达顺序即处理顺序
+        with self._receipt_lock:
+            rows, errors = validate_receipt_csv(raw_bytes)
+            if errors:
+                raise ReceiptRejectedError(errors)
+
+            with self._connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                ver = conn.execute(
+                    "SELECT * FROM published_versions WHERE version = ?",
+                    (version,),
+                ).fetchone()
+                if ver is None:
+                    raise VersionNotFoundError(f"发布版本 v{version} 不存在")
+
+                published_rows = self._version_rows(conn, version)
+                diff = self.build_reconciliation(published_rows, rows)
+                complete = not (diff["missing"] or diff["extra"]
+                                or diff["mismatch"])
+                last = conn.execute(
+                    "SELECT COALESCE(MAX(seq), 0) AS m FROM reconciliation_reports "
+                    "WHERE version = ?",
+                    (version,),
+                ).fetchone()
+                seq = last["m"] + 1
+                detail_json = json.dumps(diff, ensure_ascii=False)
+                safe_name = os.path.basename(filename or "receipt.csv")[:255]
+                cur = conn.execute(
+                    "INSERT INTO reconciliation_reports(version, seq, received_count,"
+                    " missing_count, extra_count, mismatch_count, complete, filename,"
+                    " detail, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    (version, seq, len(rows), len(diff["missing"]),
+                     len(diff["extra"]), len(diff["mismatch"]),
+                     1 if complete else 0, safe_name, detail_json, _now()),
+                )
+                report_id = cur.lastrowid
+                self._log(
+                    conn, "reconcile",
+                    f"v{version} 第 {seq} 份回执 {safe_name}：接收 {len(rows)} 行，"
+                    f"漏收 {len(diff['missing'])} / 多收 {len(diff['extra'])} / "
+                    f"浓度不符 {len(diff['mismatch'])}，"
+                    f"结论={'采齐' if complete else '未采齐'}",
+                )
+                row = conn.execute(
+                    "SELECT * FROM reconciliation_reports WHERE id = ?", (report_id,)
+                ).fetchone()
+                return self._report_to_dict(row)
 
     # ---------- 页面辅助 ----------
     @staticmethod

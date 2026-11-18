@@ -150,6 +150,117 @@ def format_concentration(value: float) -> str:
     return repr(float(value))
 
 
+def validate_receipt_csv(raw_bytes: bytes):
+    """校验下游导出的接收回执 CSV。
+
+    与发布校验 :func:`validate_csv` 的关键区别：
+    * 不要求批次号；
+    * **允许只有表头、零条数据行**——语义为下游零接收，调用方须将该版本
+      留存结果全部报告为漏收；
+    * 任何错误（编码、缺列、列数不符、空样本号/项目、重复键、非法浓度）
+      都导致整份拒绝，返回的 errors 非空时 rows 为 None。
+
+    返回 (rows, errors)：成功时 rows 为 dict 列表（可能为空列表）、
+    errors 为空列表。
+    """
+    errors: list[str] = []
+    try:
+        text = raw_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return None, ["CSV 文件必须为 UTF-8 编码"]
+    if not text.strip():
+        return None, ["CSV 文件内容为空"]
+
+    reader = csv.reader(io.StringIO(text))
+    try:
+        table = list(reader)
+    except csv.Error as exc:
+        return None, [f"CSV 解析失败：{exc}"]
+    if not table:
+        return None, ["CSV 文件内容为空"]
+
+    header = [cell.strip().lower() for cell in table[0]]
+    col_index: dict[str, int] = {}
+    for idx, name in enumerate(header):
+        canon = _HEADER_ALIASES.get(name)
+        if canon and canon not in col_index:
+            col_index[canon] = idx
+    for col in CANONICAL_HEADER:
+        if col not in col_index:
+            errors.append(
+                "表头缺少必要列：样本号 / 检测项目 / 浓度"
+                f"（当前表头：{', '.join(table[0])}）"
+            )
+            break
+    if errors:
+        return None, errors
+
+    seen: dict[tuple[str, str], int] = {}
+    rows: list[dict] = []
+    for line_no, record in enumerate(table[1:], start=2):
+        if not any(cell.strip() for cell in record):
+            continue  # 跳过整行空白
+        if len(record) != len(header):
+            errors.append(f"第 {line_no} 行：列数为 {len(record)}，应为 {len(header)}")
+            if len(errors) >= _MAX_ERRORS:
+                break
+            continue
+
+        sample_no = record[col_index["sample_no"]].strip()
+        analyte = record[col_index["analyte"]].strip()
+        conc_text = record[col_index["concentration"]].strip()
+        row_ok = True
+
+        if not sample_no:
+            errors.append(f"第 {line_no} 行：样本号为空")
+            row_ok = False
+        if not analyte:
+            errors.append(f"第 {line_no} 行：检测项目为空")
+            row_ok = False
+        if not conc_text:
+            errors.append(f"第 {line_no} 行：浓度为空")
+            row_ok = False
+
+        value = None
+        if conc_text:
+            try:
+                value = float(conc_text)
+            except ValueError:
+                errors.append(f"第 {line_no} 行：浓度“{conc_text}”不是合法数字")
+                row_ok = False
+            else:
+                if math.isnan(value) or math.isinf(value):
+                    errors.append(f"第 {line_no} 行：浓度不能为 NaN 或无穷大")
+                    row_ok = False
+                elif value < 0:
+                    errors.append(f"第 {line_no} 行：浓度 {value} 为负数，必须 ≥ 0")
+                    row_ok = False
+
+        key = (sample_no, analyte)
+        if sample_no and analyte:
+            if key in seen:
+                errors.append(
+                    f"第 {line_no} 行：样本 {sample_no} 的项目 {analyte} "
+                    f"与第 {seen[key]} 行重复，回执中同一样本同一项目不得重复"
+                )
+                row_ok = False
+            else:
+                seen[key] = line_no
+
+        if row_ok:
+            rows.append(
+                {"sample_no": sample_no, "analyte": analyte, "concentration": value}
+            )
+        if len(errors) >= _MAX_ERRORS:
+            errors.append(f"错误过多，仅展示前 {_MAX_ERRORS} 条，请修正后重新上传")
+            break
+
+    if errors:
+        return None, errors
+    # rows 为空且无错误：只有表头的回执，合法，语义为零条接收
+    return rows, []
+
+
 def render_csv(rows: list[dict]) -> str:
     """把校验通过的行渲染为规范 CSV（按样本号、项目排序，输出稳定）。"""
     buf = io.StringIO()

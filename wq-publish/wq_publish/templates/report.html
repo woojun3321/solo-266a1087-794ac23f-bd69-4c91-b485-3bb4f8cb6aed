@@ -1,0 +1,73 @@
+{% extends "base.html" %}
+{% block title %}对账报告 #{{ report.seq }} · v{{ report.version }}{% endblock %}
+{% block content %}
+
+<div class="card">
+  <h2>
+    v{{ report.version }}（批次 {{ ver.batch_no }}）对账报告 #{{ report.seq }}
+    {% if report.complete %}<span class="tag ok">采齐</span>
+    {% else %}<span class="tag warn">未采齐</span>{% endif %}
+  </h2>
+  <div class="meta">
+    <div><b>对应发布版本</b><span>v{{ report.version }}
+      {% if report.version == current_version %}<span class="tag same">当前版本</span>
+      {% else %}<span class="tag same">历史版本</span>{% endif %}
+    </span></div>
+    <div><b>回执文件</b><span style="font-size:14px">{{ report.filename }}</span></div>
+    <div><b>上传时间 (UTC)</b><span style="font-size:15px">{{ report.created_at }}</span></div>
+    <div><b>回执接收行数</b><span>{{ report.received_count }}</span></div>
+  </div>
+  <p class="muted" style="margin-bottom:0">
+    本报告基于 v{{ report.version }} 的留存结果逐项比对生成并持久保存；
+    后续重传只新增报告，不会修改或删除本报告。
+    {% if report.received_count == 0 %}该回执只有表头，表示下游<strong>零条接收</strong>，
+    留存结果已全部列为漏收。{% endif %}
+  </p>
+  <div class="actions">
+    <a href="{{ url_for('reconcile_page', version=report.version) }}">
+      <button type="button" class="ghost">返回 v{{ report.version }} 对账页</button>
+    </a>
+    <a href="{{ url_for('index') }}"><button type="button" class="ghost">返回首页</button></a>
+  </div>
+</div>
+
+<div class="grid2">
+  <div class="card">
+    <h2><span class="tag miss">漏收</span> 留存有、回执无（{{ report.detail.missing|length }}）</h2>
+    {% if report.detail.missing %}
+    <div class="scroll"><table>
+      <thead><tr><th>样本号</th><th>检测项目</th><th>留存浓度</th></tr></thead>
+      <tbody>{% for d in report.detail.missing %}
+        <tr><td>{{ d.sample_no }}</td><td>{{ d.analyte }}</td><td>{{ d.published|conc }}</td></tr>
+      {% endfor %}</tbody>
+    </table></div>
+    {% else %}<p class="muted">无</p>{% endif %}
+  </div>
+
+  <div class="card">
+    <h2><span class="tag extra">多收</span> 回执有、留存无（{{ report.detail.extra|length }}）</h2>
+    {% if report.detail.extra %}
+    <div class="scroll"><table>
+      <thead><tr><th>样本号</th><th>检测项目</th><th>回执浓度</th></tr></thead>
+      <tbody>{% for d in report.detail.extra %}
+        <tr><td>{{ d.sample_no }}</td><td>{{ d.analyte }}</td><td>{{ d.received|conc }}</td></tr>
+      {% endfor %}</tbody>
+    </table></div>
+    {% else %}<p class="muted">无</p>{% endif %}
+  </div>
+</div>
+
+<div class="card">
+  <h2><span class="tag mm">浓度不符</span> 同键浓度不一致（{{ report.detail.mismatch|length }}）</h2>
+  {% if report.detail.mismatch %}
+  <div class="scroll"><table>
+    <thead><tr><th>样本号</th><th>检测项目</th><th>留存浓度</th><th>回执浓度</th></tr></thead>
+    <tbody>{% for d in report.detail.mismatch %}
+      <tr><td>{{ d.sample_no }}</td><td>{{ d.analyte }}</td>
+          <td>{{ d.published|conc }}</td><td><strong>{{ d.received|conc }}</strong></td></tr>
+    {% endfor %}</tbody>
+  </table></div>
+  {% else %}<p class="muted">无</p>{% endif %}
+</div>
+
+{% endblock %}

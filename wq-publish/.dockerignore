@@ -1,0 +1,10 @@
+.venv/
+data/
+downstream/
+__pycache__/
+*.pyc
+.pytest_cache/
+.git/
+.gitignore
+tests/
+*.md

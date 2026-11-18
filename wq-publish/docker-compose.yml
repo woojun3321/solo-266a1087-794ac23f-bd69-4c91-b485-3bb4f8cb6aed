@@ -1,0 +1,20 @@
+services:
+  wq-publish:
+    build: .
+    image: wq-publish:latest
+    container_name: wq-publish
+    ports:
+      - "5000:5000"
+    environment:
+      # SQLite、对账报告、flask 密钥、隔离区
+      WQ_DATA_DIR: /data
+      # 下游采集程序固定读取的 published_results.csv
+      WQ_DOWNSTREAM_DIR: /downstream
+    volumes:
+      - wq_data:/data
+      - wq_downstream:/downstream
+    restart: unless-stopped
+
+volumes:
+  wq_data:
+  wq_downstream:

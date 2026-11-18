@@ -1,0 +1,94 @@
+{% extends "base.html" %}
+{% block title %}下游接收对账 · 水质批次修订发布{% endblock %}
+{% block content %}
+
+<div class="card">
+  <h2>下游接收对账</h2>
+  <form method="get" action="{{ url_for('reconcile_page') }}" style="display:flex;gap:12px;align-items:flex-end;flex-wrap:wrap">
+    <div style="flex:1;min-width:240px">
+      <label for="version">选择已发布版本</label>
+      <select id="version" name="version" style="width:100%;padding:9px 10px;border:1px solid var(--line);border-radius:7px;font-size:14px">
+        {% for v in versions %}
+        <option value="{{ v.version }}" {% if v.version == selected %}selected{% endif %}>
+          v{{ v.version }} · {{ v.batch_no }} · {{ v.row_count }} 行
+          {% if v.recon_complete is none %}（尚待对账）
+          {% elif v.recon_complete %}（已采齐）
+          {% else %}（未采齐）{% endif %}
+        </option>
+        {% endfor %}
+      </select>
+    </div>
+    <button type="submit" class="ghost">切换版本</button>
+  </form>
+  <p class="muted" style="margin-bottom:0">
+    对账始终针对选定的发布版本：该版本留存结果固定不变，回执只影响本版本的对账报告，
+    不阻塞、不改变任何发布。当前登记版本为
+    <strong>v{{ current_version if current_version is not none else '—' }}</strong>。
+  </p>
+</div>
+
+<div class="card">
+  <h2>v{{ selected }}（批次 {{ ver.batch_no }}）留存结果 · 共 {{ published_rows|length }} 行</h2>
+  <div class="scroll">
+    <table>
+      <thead><tr><th>样本号</th><th>检测项目</th><th>留存浓度 (mg/L)</th></tr></thead>
+      <tbody>
+      {% for r in published_rows %}
+        <tr><td>{{ r.sample_no }}</td><td>{{ r.analyte }}</td><td>{{ r.concentration|conc }}</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<div class="card">
+  <h2>上传下游接收回执 CSV</h2>
+  <form method="post" action="{{ url_for('reconcile_upload', version=selected) }}"
+        enctype="multipart/form-data">
+    <label for="receipt_file">下游导出的完整接收 CSV（表头需含：样本号 / 检测项目 / 浓度，兼容中英文表头）</label>
+    <input type="file" id="receipt_file" name="receipt_file" accept=".csv,text/csv" required>
+    <p class="muted">
+      规则：回执中同一样本同一检测项目不得重复；浓度必须是非负数字，否则<strong>整份拒绝</strong>，
+      不会改变上次完整报告。<strong>只有表头的回执表示下游零条接收</strong>，将报告全部留存结果为漏收。
+      同一版本可多次重传：每次校验通过都会新增一份报告，“采齐”以最新一份为准；
+      先上传的回执即使处理更慢，也不会覆盖后上传的报告。
+    </p>
+    <button type="submit">校验并生成对账报告</button>
+  </form>
+</div>
+
+<div class="card">
+  <h2>本版本对账报告（共 {{ reports|length }} 份，新→旧）</h2>
+  {% if reports %}
+  <table>
+    <thead><tr>
+      <th style="width:60px">序号</th><th style="width:200px">上传时间 (UTC)</th>
+      <th>回执文件</th><th style="width:90px">接收行数</th>
+      <th style="width:80px">漏收</th><th style="width:80px">多收</th>
+      <th style="width:90px">浓度不符</th><th style="width:100px">结论</th><th>操作</th>
+    </tr></thead>
+    <tbody>
+    {% for r in reports %}
+      <tr>
+        <td>#{{ r.seq }}{% if loop.first %} <span class="tag same">最新</span>{% endif %}</td>
+        <td>{{ r.created_at }}</td>
+        <td>{{ r.filename }}</td>
+        <td>{{ r.received_count }}</td>
+        <td>{{ r.missing_count }}</td>
+        <td>{{ r.extra_count }}</td>
+        <td>{{ r.mismatch_count }}</td>
+        <td>
+          {% if r.complete %}<span class="tag ok">采齐</span>
+          {% else %}<span class="tag warn">未采齐</span>{% endif %}
+        </td>
+        <td><a href="{{ url_for('report_page', report_id=r.id) }}">查看明细</a></td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="muted" style="margin-bottom:0">本版本尚无对账报告。上传第一份回执后，报告将持久保存，重启后仍可查看。</p>
+  {% endif %}
+</div>
+
+{% endblock %}

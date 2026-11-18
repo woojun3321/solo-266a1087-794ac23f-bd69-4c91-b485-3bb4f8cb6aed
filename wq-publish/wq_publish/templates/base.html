@@ -38,6 +38,12 @@
     .tag.upd { background:#fffaeb; color:var(--amber); }
     .tag.del { background:#fef3f2; color:var(--red); }
     .tag.same { background:#f2f4f7; color:#475467; }
+    .tag.ok { background:#ecfdf3; color:var(--green); }
+    .tag.warn { background:#fef3f2; color:var(--red); }
+    .tag.pending { background:#fffaeb; color:var(--amber); }
+    .tag.miss { background:#fef3f2; color:var(--red); }
+    .tag.extra { background:#eff8ff; color:var(--blue); }
+    .tag.mm { background:#fffaeb; color:var(--amber); }
     .banner { border:1px solid #fecdca; background:#fef3f2; color:var(--red);
               border-radius:8px; padding:12px 16px; margin-bottom:16px; font-size:14px; }
     .muted { color:#667085; font-size:13px; }
@@ -49,7 +55,13 @@
   </style>
 </head>
 <body>
-  <header><h1>水质实验室 · 批次修订发布台</h1></header>
+  <header>
+    <h1>水质实验室 · 批次修订发布台</h1>
+    <nav style="margin-top:6px;font-size:13px">
+      <a href="{{ url_for('index') }}" style="color:#cfe0ff;text-decoration:none;margin-right:18px">发布台首页</a>
+      <a href="{{ url_for('reconcile_page') }}" style="color:#cfe0ff;text-decoration:none">下游接收对账</a>
+    </nav>
+  </header>
   <main>
     {% with messages = get_flashed_messages(with_categories=true) %}
       {% for category, message in messages %}
